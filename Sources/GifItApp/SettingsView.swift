@@ -4,18 +4,57 @@ import SwiftUI
 struct SettingsView: View {
   @ObservedObject var model: AppModel
 
+  private var qualityHint: String {
+    switch model.settings.gifQuality {
+    case .low: "Small files"
+    case .standard: "Everyday demos"
+    case .high: "Smooth animations, larger files"
+    }
+  }
+
   var body: some View {
     Form {
       Section {
-        Button {
-          model.requestCapture()
-        } label: {
-          Label("Capture Window", systemImage: "viewfinder.rectangular")
-            .frame(maxWidth: .infinity)
+        HStack {
+          ForEach(CaptureMode.allCases, id: \.self) { mode in
+            Button {
+              model.requestCapture(mode)
+            } label: {
+              Label(
+                mode == .frontmostWindow ? "Capture Window" : "Capture Screen",
+                systemImage: mode == .frontmostWindow ? "macwindow" : "display"
+              )
+              .frame(maxWidth: .infinity)
+            }
+          }
         }
         .buttonStyle(.borderedProminent)
         .controlSize(.large)
         .disabled(!model.canCapture)
+      }
+
+      Section("Shortcuts") {
+        ForEach(CaptureMode.allCases, id: \.self) { mode in
+          let editing = model.editingShortcut == mode
+          LabeledContent(mode.title) {
+            Button(editing ? "Cancel" : model.settings[shortcutFor: mode].displayName) {
+              if editing {
+                model.cancelShortcutRecording()
+              } else {
+                model.beginShortcutRecording(for: mode)
+              }
+            }
+            .disabled(!editing && !model.canCapture)
+            .frame(minWidth: 90)
+          }
+        }
+        Text(
+          model.editingShortcut == nil
+            ? "Current Screen records the display under the pointer. Either shortcut stops recording."
+            : model.statusMessage
+        )
+        .font(.caption)
+        .foregroundStyle(.secondary)
       }
 
       Section("Output") {
@@ -43,11 +82,11 @@ struct SettingsView: View {
               Text(quality.displayName).tag(quality)
             }
           }
-          .help("Higher quality produces smoother, larger GIF files.")
+          .pickerStyle(.segmented)
 
           Text(
             "\(Int(model.settings.gifQuality.framesPerSecond)) fps · "
-              + "up to \(Int(model.settings.gifQuality.maximumPixelDimension)) px"
+              + "up to \(Int(model.settings.gifQuality.maximumPixelDimension)) px on the long edge · \(qualityHint)"
           )
           .font(.caption)
           .foregroundStyle(.secondary)
@@ -95,17 +134,6 @@ struct SettingsView: View {
         LabeledContent("Maximum duration", value: "30 seconds")
       }
 
-      Section("Shortcut") {
-        HStack {
-          Text("Start or stop capture")
-          Spacer()
-          Button(model.isRecordingShortcut ? "Press keys…" : model.settings.shortcut.displayName) {
-            model.beginShortcutRecording()
-          }
-          .frame(minWidth: 90)
-        }
-      }
-
       Section("Permission") {
         HStack {
           Label(
@@ -126,6 +154,7 @@ struct SettingsView: View {
     }
     .formStyle(.grouped)
     .padding()
-    .frame(width: 520, height: 540)
+    .frame(width: 520, height: 620)
+    .onDisappear { model.cancelShortcutRecording() }
   }
 }

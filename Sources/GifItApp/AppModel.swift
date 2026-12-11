@@ -2,15 +2,14 @@ import AppKit
 import Combine
 import GifItCore
 import GifItMac
-@preconcurrency import ScreenCaptureKit
 
 @MainActor
 final class AppModel: ObservableObject {
   @Published private(set) var phase: CapturePhase = .idle
-  @Published private(set) var statusMessage = "Ready to capture a window"
+  @Published private(set) var statusMessage = "Ready to capture a window or screen"
   @Published private(set) var settings: CaptureSettings
   @Published private(set) var screenRecordingGranted = ScreenRecordingPermission.isGranted
-  @Published private(set) var isRecordingShortcut = false
+  @Published private(set) var editingShortcut: CaptureMode?
 
   private let persistence: SettingsPersistence
   private let picker: WindowPickerCoordinator
@@ -21,6 +20,8 @@ final class AppModel: ObservableObject {
   private let artifacts: any ArtifactStoring
   private let hotKey: GlobalShortcutRegistrar
   private let recordingPanel: RecordingPanelController
+  private let preview = RecordingPreviewController()
+  private var captureScreen: NSScreen?
   private let fileManager: FileManager
 
   private var machine = CaptureStateMachine()
@@ -36,7 +37,7 @@ final class AppModel: ObservableObject {
   private var shortcutMonitor: Any?
   private var activationObserver: NSObjectProtocol?
   private var isTerminating = false
-  private(set) var lastArtifact: URL?
+  @Published private(set) var lastArtifact: URL?
 
   init(
     persistence: SettingsPersistence = SettingsPersistence(),
@@ -63,16 +64,18 @@ final class AppModel: ObservableObject {
     settings = persistence.load()
 
     picker.onSelection = { [weak self] filter in
-      self?.launchRecording(filter: filter)
+      guard let self, self.isPickerDrivenCapture else { return }
+      self.launchRecording(CaptureTarget(window: filter))
     }
     picker.onCancellation = { [weak self] _ in
-      guard let self else { return }
+      guard let self, self.isPickerDrivenCapture else { return }
       switch self.phase {
       case .starting:
         Task { @MainActor in await self.cancelStartup() }
       case .recording:
         Task { @MainActor in await self.stopRecording() }
       case .picking:
+        self.isPickerDrivenCapture = false
         self.picker.deactivate()
         self.transition(.pickerCancelled)
         self.statusMessage = "Capture cancelled"
@@ -81,7 +84,8 @@ final class AppModel: ObservableObject {
       }
     }
     picker.onFailure = { [weak self] error in
-      Task { @MainActor in await self?.failWorkflow(error) }
+      guard let self, self.isPickerDrivenCapture else { return }
+      Task { @MainActor in await self.failWorkflow(error) }
     }
     recorder.onUnexpectedFinish = { [weak self] result in
       Task { @MainActor in self?.unexpectedFinish(result) }
@@ -96,8 +100,21 @@ final class AppModel: ObservableObject {
       }
     }
 
-    registerShortcut(settings.shortcut)
-    Task { [artifacts] in try? await artifacts.prune() }
+    hotKey.onPress = { [weak self] mode in self?.handleHotKey(mode) }
+    for mode in CaptureMode.allCases {
+      do {
+        try hotKey.register(settings[shortcutFor: mode], for: mode)
+      } catch {
+        statusMessage =
+          "\(settings[shortcutFor: mode].displayName) is unavailable. Choose another shortcut."
+      }
+    }
+    Task { [weak self, artifacts] in
+      try? await artifacts.prune()
+      let recent = try? await artifacts.latestRecording()
+      guard let self, self.workflowID == 0, self.lastArtifact == nil else { return }
+      self.lastArtifact = recent
+    }
   }
 
   var menuBarSymbol: String {
@@ -111,7 +128,7 @@ final class AppModel: ObservableObject {
 
   var canCapture: Bool {
     switch phase {
-    case .idle, .failed: !isTerminating
+    case .idle, .failed: !isTerminating && editingShortcut == nil
     default: false
     }
   }
@@ -119,10 +136,15 @@ final class AppModel: ObservableObject {
   var canStop: Bool { phase.isRecording && !isTerminating }
   var hasLastArtifact: Bool { lastArtifact.map(isPlausibleArtifact) == true }
 
-  func toggleCapture() {
+  private func handleHotKey(_ mode: CaptureMode) {
+    // Carbon can intercept an existing binding before the local key monitor sees it.
+    if editingShortcut != nil {
+      handleExistingShortcut(mode)
+      return
+    }
     switch phase {
     case .idle, .failed:
-      requestCapture()
+      requestCapture(mode)
     case .recording:
       Task { await stopRecording() }
     default:
@@ -130,34 +152,46 @@ final class AppModel: ObservableObject {
     }
   }
 
-  /// Records the window that is already in front, with no picker to click through.
-  func requestCapture() {
-    guard canCapture, ensureScreenRecordingAccess() else { return }
-    isPickerDrivenCapture = false
-    transition(.requestPicker)
+  func requestCapture(_ mode: CaptureMode) {
+    let screen = mode == .currentScreen ? CaptureTarget.screenUnderPointer() : nil
+    guard beginSelection() else { return }
     statusMessage = "Starting recording…"
     let id = workflowID
     resolveTask = Task { @MainActor [weak self] in
       guard let self else { return }
       defer { self.resolveTask = nil }
       do {
-        let filter = try await self.frontmostWindow.locate()
+        let target: CaptureTarget
+        switch mode {
+        case .frontmostWindow:
+          target = CaptureTarget(window: try await self.frontmostWindow.locate())
+        case .currentScreen:
+          target = try await CaptureTarget(screen: screen)
+        }
         guard self.phase == .picking, id == self.workflowID, !self.isTerminating else { return }
-        self.launchRecording(filter: filter)
+        self.launchRecording(target)
       } catch {
         guard self.phase == .picking, id == self.workflowID, !self.isTerminating else { return }
-        // No window qualified (for example, only overlays are on screen). Fall back to the
-        // system picker rather than failing the capture outright.
-        self.presentPicker()
+        if mode == .frontmostWindow {
+          self.presentPicker()
+        } else {
+          await self.failWorkflow(error)
+        }
       }
     }
   }
 
-  /// Opens the system window picker so a background window can be chosen explicitly.
   func requestCaptureWithPicker() {
-    guard canCapture, ensureScreenRecordingAccess() else { return }
-    transition(.requestPicker)
+    guard beginSelection() else { return }
     presentPicker()
+  }
+
+  private func beginSelection() -> Bool {
+    guard canCapture, ensureScreenRecordingAccess() else { return false }
+    preview.dismiss()
+    isPickerDrivenCapture = false
+    transition(.requestPicker)
+    return true
   }
 
   private func ensureScreenRecordingAccess() -> Bool {
@@ -241,9 +275,9 @@ final class AppModel: ObservableObject {
     NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true))
   }
 
-  func beginShortcutRecording() {
-    guard shortcutMonitor == nil, !isTerminating else { return }
-    isRecordingShortcut = true
+  func beginShortcutRecording(for mode: CaptureMode) {
+    guard canCapture else { return }
+    editingShortcut = mode
     statusMessage = "Press a shortcut, or Escape to cancel"
     shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) {
       [weak self] event in
@@ -265,6 +299,14 @@ final class AppModel: ObservableObject {
       ? "Screen Recording is allowed"
       : "Enable Gif It in Screen Recording, then relaunch"
     ScreenRecordingPermission.openSystemSettings()
+  }
+
+  func previewLastRecording() {
+    guard let artifact = lastArtifact, isPlausibleArtifact(artifact) else {
+      statusMessage = "No recording available to preview"
+      return
+    }
+    preview.showPreview(for: artifact)
   }
 
   func saveLastRecordingAs() {
@@ -305,6 +347,7 @@ final class AppModel: ObservableObject {
     }
     isTerminating = true
     finishShortcutRecording()
+    preview.dismiss()
     picker.deactivate()
     recordingPanel.hide()
     autoStopTask?.cancel()
@@ -338,30 +381,32 @@ final class AppModel: ObservableObject {
     autoStopTask?.cancel()
     resolveTask?.cancel()
     finishShortcutRecording()
+    preview.dismiss()
     picker.deactivate()
     recordingPanel.hide()
     await recorder.cancel()
     preserveOrRemoveWorkingArtifact()
   }
 
-  private func launchRecording(filter: SCContentFilter) {
+  private func launchRecording(_ target: CaptureTarget) {
     guard phase == .picking, !isTerminating else { return }
     workflowID &+= 1
     let id = workflowID
     let snapshot = settings
+    captureScreen = target.panelScreen ?? CaptureTarget.screenUnderPointer()
     activeSettings = snapshot
     recordingStartedAt = nil
     transition(.pickerSelected)
     statusMessage = "Starting recording…"
     let task = Task { @MainActor [weak self] in
       guard let self else { return }
-      await self.startRecording(filter: filter, settings: snapshot, workflowID: id)
+      await self.startRecording(target: target, settings: snapshot, workflowID: id)
     }
     startTask = task
   }
 
   private func startRecording(
-    filter: SCContentFilter,
+    target: CaptureTarget,
     settings snapshot: CaptureSettings,
     workflowID id: UInt64
   ) async {
@@ -373,7 +418,7 @@ final class AppModel: ObservableObject {
       }
       currentWorkingURL = workingURL
       try await recorder.start(
-        filter: filter,
+        filter: target.filter,
         outputURL: workingURL,
         options: RecordingOptions(
           includesCursor: snapshot.includesCursor,
@@ -393,8 +438,10 @@ final class AppModel: ObservableObject {
       recordingStartedAt = startedAt
       transition(.recordingStarted)
       statusMessage = "Recording • 0:00 / 0:30"
-      recordingPanel.show(startedAt: startedAt) { [weak self] in
-        Task { @MainActor in await self?.stopRecording() }
+      if target.showsPanel {
+        recordingPanel.show(startedAt: startedAt, on: target.panelScreen) { [weak self] in
+          Task { @MainActor in await self?.stopRecording() }
+        }
       }
       autoStopTask = Task { [weak self] in
         try? await Task.sleep(for: .seconds(30))
@@ -423,8 +470,7 @@ final class AppModel: ObservableObject {
     } else {
       await removeCurrentWorkingArtifact()
     }
-    activeSettings = nil
-    recordingStartedAt = nil
+    clearActiveWorkflow()
     transition(.pickerCancelled)
     statusMessage = "Capture cancelled"
   }
@@ -531,6 +577,9 @@ final class AppModel: ObservableObject {
       settings.destination == .clipboard
       ? "Copied \(artifact.lastPathComponent)"
       : "Saved \(deliveredURL.lastPathComponent)"
+    if !isTerminating {
+      preview.showThumbnail(for: artifact, on: captureScreen)
+    }
     clearActiveWorkflow()
     try? await artifacts.prune(preserving: [artifact])
   }
@@ -564,10 +613,12 @@ final class AppModel: ObservableObject {
     resolveTask?.cancel()
     resolveTask = nil
     recordingPanel.hide()
+    isPickerDrivenCapture = false
     picker.deactivate()
   }
 
   private func clearActiveWorkflow() {
+    captureScreen = nil
     activeSettings = nil
     recordingStartedAt = nil
   }
@@ -595,18 +646,25 @@ final class AppModel: ObservableObject {
     return values.isRegularFile == true && (values.fileSize ?? 0) > 0
   }
 
-  private func registerShortcut(_ shortcut: GlobalShortcut) {
-    do {
-      try hotKey.register(shortcut: shortcut) { [weak self] in self?.toggleCapture() }
-    } catch {
-      statusMessage = error.localizedDescription
+  func cancelShortcutRecording() {
+    guard editingShortcut != nil else { return }
+    finishShortcutRecording()
+    statusMessage = "Shortcut unchanged"
+  }
+
+  private func handleExistingShortcut(_ mode: CaptureMode) {
+    if editingShortcut == mode {
+      cancelShortcutRecording()
+    } else {
+      statusMessage = "That shortcut is assigned to the other capture mode."
+      NSSound.beep()
     }
   }
 
   private func handleShortcutEvent(_ event: NSEvent) {
+    guard let mode = editingShortcut else { return }
     if event.keyCode == 53 {
-      finishShortcutRecording()
-      statusMessage = "Shortcut unchanged"
+      cancelShortcutRecording()
       return
     }
 
@@ -627,9 +685,13 @@ final class AppModel: ObservableObject {
       keyLabel: Self.keyLabel(for: event),
       modifiers: modifiers
     )
+    if let existing = settings.mode(for: shortcut) {
+      handleExistingShortcut(existing)
+      return
+    }
     do {
-      try hotKey.register(shortcut: shortcut) { [weak self] in self?.toggleCapture() }
-      settings.shortcut = shortcut
+      try hotKey.register(shortcut, for: mode)
+      settings[shortcutFor: mode] = shortcut
       persistSettings()
       finishShortcutRecording()
       statusMessage = "Shortcut set to \(shortcut.displayName)"
@@ -642,7 +704,7 @@ final class AppModel: ObservableObject {
   private func finishShortcutRecording() {
     if let shortcutMonitor { NSEvent.removeMonitor(shortcutMonitor) }
     shortcutMonitor = nil
-    isRecordingShortcut = false
+    editingShortcut = nil
   }
 
   private func persistSettings() {

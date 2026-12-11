@@ -81,25 +81,38 @@ public actor MediaExporter {
       throw MediaExporterError.readerFailed(reader.error)
     }
 
-    let frameDelay = 1.0 / framesPerSecond
-    let frameProperties =
-      [
-        kCGImagePropertyGIFDictionary: [
-          kCGImagePropertyGIFDelayTime: frameDelay,
-          kCGImagePropertyGIFUnclampedDelayTime: frameDelay,
-        ]
-      ] as CFDictionary
     var emitted = 0
-    var nextTargetTime = 0.0
     var firstPresentationTime: Double?
     var lastImage: CGImage?
+
+    func emit(_ image: CGImage) throws {
+      try Task.checkCancellation()
+      let delay = quality.frameDelay(at: emitted)
+      let properties =
+        [
+          kCGImagePropertyGIFDictionary: [
+            kCGImagePropertyGIFDelayTime: delay,
+            kCGImagePropertyGIFUnclampedDelayTime: delay,
+          ]
+        ] as CFDictionary
+      CGImageDestinationAddImage(destination, image, properties)
+      emitted += 1
+      progress(Double(emitted) / Double(frameCount))
+    }
 
     while emitted < frameCount, let sample = output.copyNextSampleBuffer() {
       try Task.checkCancellation()
       let presentation = CMSampleBufferGetPresentationTimeStamp(sample).seconds
       if firstPresentationTime == nil { firstPresentationTime = presentation }
-      let relativeTime = presentation - (firstPresentationTime ?? presentation)
-      guard relativeTime + 0.001 >= nextTargetTime else { continue }
+      let time = presentation - (firstPresentationTime ?? presentation)
+      let index = min(frameCount - 1, Int((time * framesPerSecond).rounded()))
+      guard index >= emitted else { continue }
+
+      // ScreenCaptureKit may skip unchanged frames. Hold the previous image
+      // through each gap so later motion stays at its original time.
+      if let lastImage {
+        while emitted < index { try emit(lastImage) }
+      }
       guard
         let pixelBuffer = CMSampleBufferGetImageBuffer(sample),
         let image = makeImage(
@@ -107,22 +120,14 @@ public actor MediaExporter {
           maximumPixelDimension: quality.maximumPixelDimension
         )
       else { continue }
-
-      CGImageDestinationAddImage(destination, image, frameProperties)
+      try emit(image)
       lastImage = image
-      emitted += 1
-      nextTargetTime = Double(emitted) * frameDelay
-      progress(Double(emitted) / Double(frameCount))
     }
 
     guard let lastImage else {
       throw MediaExporterError.noFrames
     }
-    while emitted < frameCount {
-      CGImageDestinationAddImage(destination, lastImage, frameProperties)
-      emitted += 1
-      progress(Double(emitted) / Double(frameCount))
-    }
+    while emitted < frameCount { try emit(lastImage) }
 
     guard reader.status == .completed || reader.status == .reading else {
       throw MediaExporterError.readerFailed(reader.error)
@@ -140,7 +145,10 @@ public actor MediaExporter {
     let source = CIImage(cvPixelBuffer: pixelBuffer)
     let longestEdge = max(source.extent.width, source.extent.height)
     let scale = min(1, maximumPixelDimension / longestEdge)
-    let scaled = source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+    let scaled = source.transformed(
+      by: CGAffineTransform(scaleX: scale, y: scale),
+      highQualityDownsample: true
+    )
     return context.createCGImage(scaled, from: scaled.extent.integral)
   }
 }

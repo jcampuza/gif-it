@@ -8,20 +8,17 @@ struct MenuBarContent: View {
   @Environment(\.openSettings) private var openSettings
 
   var body: some View {
-    if let keyEquivalent = model.settings.shortcut.menuKeyEquivalent {
-      Button("Capture Frontmost Window") {
-        model.requestCapture()
+    ForEach(CaptureMode.allCases, id: \.self) { mode in
+      let shortcut = model.settings[shortcutFor: mode]
+      let title = "Capture \(mode.title)"
+      if let key = shortcut.menuKeyEquivalent {
+        Button(title) { model.requestCapture(mode) }
+          .keyboardShortcut(key, modifiers: shortcut.menuEventModifiers)
+          .disabled(!model.canCapture)
+      } else {
+        Button("\(title)  \(shortcut.displayName)") { model.requestCapture(mode) }
+          .disabled(!model.canCapture)
       }
-      .keyboardShortcut(
-        keyEquivalent,
-        modifiers: model.settings.shortcut.menuEventModifiers
-      )
-      .disabled(!model.canCapture)
-    } else {
-      Button("Capture Frontmost Window  \(model.settings.shortcut.displayName)") {
-        model.requestCapture()
-      }
-      .disabled(!model.canCapture)
     }
 
     Button("Choose Window to Capture…") {
@@ -41,6 +38,11 @@ struct MenuBarContent: View {
     } else {
       Text(model.statusMessage)
     }
+
+    Button("Preview Last Recording") {
+      model.previewLastRecording()
+    }
+    .disabled(!model.hasLastArtifact || !model.canCapture)
 
     Button("Re-copy Last Recording to Clipboard") {
       model.recopyLastRecording()
@@ -64,6 +66,15 @@ struct MenuBarContent: View {
       requestQuit()
     }
     .keyboardShortcut("q")
+  }
+}
+
+extension CaptureMode {
+  var title: String {
+    switch self {
+    case .frontmostWindow: "Frontmost Window"
+    case .currentScreen: "Current Screen"
+    }
   }
 }
 
