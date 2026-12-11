@@ -21,6 +21,7 @@ protocol RecordingControlling: AnyObject {
 extension ScreenCaptureRecorder: RecordingControlling {}
 
 protocol ArtifactStoring: Actor {
+  func latestRecording() throws -> URL?
   func makeWorkingURL() throws -> URL
   func makeFinalURL(for format: CaptureFormat, date: Date) throws -> URL
   func promoteMP4(_ source: URL, date: Date) throws -> URL

@@ -3,6 +3,7 @@ import Foundation
 import GifItCore
 import Testing
 import UniformTypeIdentifiers
+
 @testable import GifItMac
 
 @MainActor
@@ -58,6 +59,27 @@ private final class PasteboardItemStub: ArtifactPasteboardItemBuilding {
   #expect(second.deletingPathExtension().lastPathComponent.hasSuffix(" 2"))
 }
 
+@Test func latestRecordingSkipsWorkingFilesAndEmptyExports() async throws {
+  let root = FileManager.default.temporaryDirectory
+    .appendingPathComponent(UUID().uuidString, isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let store = ArtifactStore(rootURL: root)
+  #expect(try await store.latestRecording() == nil)
+  let gif = try await store.makeFinalURL(for: .gif)
+  let video = try await store.makeFinalURL(for: .mp4)
+  let working = try await store.makeWorkingURL()
+  try Data([1]).write(to: gif)
+  try Data().write(to: video)
+  try Data([2]).write(to: working)
+  let latestGIF = try #require(try await store.latestRecording())
+  #expect(latestGIF == gif)
+  try Data([3]).write(to: video)
+  try FileManager.default.setAttributes(
+    [.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: gif.path)
+  let latestVideo = try #require(try await store.latestRecording())
+  #expect(latestVideo == video)
+}
+
 @Test func settingsPersistenceRoundTrips() {
   let suiteName = "GifItTests.\(UUID().uuidString)"
   let defaults = UserDefaults(suiteName: suiteName)!
@@ -68,6 +90,9 @@ private final class PasteboardItemStub: ArtifactPasteboardItemBuilding {
   settings.gifQuality = .high
   settings.destination = .folder
   settings.folderPath = "/tmp/Exports"
+  settings.shortcut = GlobalShortcut(keyCode: 8, keyLabel: "C", modifiers: [.command, .option])
+  settings.screenShortcut = GlobalShortcut(
+    keyCode: 1, keyLabel: "S", modifiers: [.control, .option])
 
   persistence.save(settings)
 

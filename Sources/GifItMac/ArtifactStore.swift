@@ -52,29 +52,42 @@ public actor ArtifactStore {
     limit: Int = 10,
     preserving: Set<URL> = []
   ) throws {
+    let kept = Set(preserving.map(\.standardizedFileURL))
+    let files = try cachedFiles().filter { !kept.contains($0.url.standardizedFileURL) }
+    for (index, entry) in files.enumerated() {
+      if index >= limit || now.timeIntervalSince(entry.modified) > maximumAge {
+        try? fileManager.removeItem(at: entry.url)
+      }
+    }
+  }
+
+  /// Only finished, named exports can be reopened after a relaunch.
+  public func latestRecording() throws -> URL? {
+    try cachedFiles().first { entry in
+      entry.size > 0 && entry.url.lastPathComponent.hasPrefix("Gif It ")
+        && CaptureFormat(rawValue: entry.url.pathExtension.lowercased()) != nil
+    }?.url
+  }
+
+  private typealias CachedFile = (url: URL, modified: Date, size: Int)
+
+  private func cachedFiles() throws -> [CachedFile] {
     try ensureRoot()
-    let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey]
+    let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey, .fileSizeKey]
     let entries = try fileManager.contentsOfDirectory(
       at: rootURL,
       includingPropertiesForKeys: Array(keys),
       options: [.skipsHiddenFiles]
     )
-    let kept = Set(preserving.map(\.standardizedFileURL))
-    let files = entries.compactMap { url -> (URL, Date)? in
-      guard
-        !kept.contains(url.standardizedFileURL),
-        let values = try? url.resourceValues(forKeys: keys),
+    return entries.compactMap { url -> CachedFile? in
+      guard let values = try? url.resourceValues(forKeys: keys),
         values.isRegularFile == true
       else { return nil }
-      return (url, values.contentModificationDate ?? .distantPast)
+      // Use the same root as makeFinalURL even when the directory is a symlink.
+      let file = rootURL.appendingPathComponent(url.lastPathComponent)
+      return (file, values.contentModificationDate ?? .distantPast, values.fileSize ?? 0)
     }
-    .sorted { $0.1 > $1.1 }
-
-    for (index, entry) in files.enumerated() {
-      if index >= limit || now.timeIntervalSince(entry.1) > maximumAge {
-        try? fileManager.removeItem(at: entry.0)
-      }
-    }
+    .sorted { $0.modified > $1.modified }
   }
 
   private func ensureRoot() throws {

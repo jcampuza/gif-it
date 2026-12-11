@@ -1,9 +1,8 @@
 # Gif It
 
-Gif It is a small, native macOS menu-bar app for recording a window as a GIF
-or MP4. The shortcut records whichever window is already in front, captures the
-cursor and optional click rings, then copies the result to the clipboard or
-saves it to a folder.
+Gif It is a small, native macOS menu-bar app for recording a window or an
+entire display as a GIF or MP4. It captures the cursor and optional click
+rings, then copies the result to the clipboard or saves it to a folder.
 
 The app is built with SwiftUI, AppKit, ScreenCaptureKit, AVFoundation, and
 Image I/O. It has no third-party dependencies and does not require an Xcode
@@ -11,26 +10,49 @@ project.
 
 ## How it works
 
-1. Press the global shortcut or choose **Capture Frontmost Window** from the
-   menu bar. Recording starts immediately on the window that is already in
-   front, so focus is never taken away from it.
-2. Interact with the window while Gif It records it.
-3. Press the shortcut again, choose **Stop Recording**, or use the floating
-   Stop control.
-4. Gif It converts and delivers the recording immediately.
+Start a recording with a global shortcut or the corresponding menu-bar command.
 
-To record a window that is not in front, choose **Choose Window to Capture…**
-and pick it with macOS's **Share This Window** control.
+| Menu command | Default shortcut | What gets recorded |
+| --- | --- | --- |
+| **Capture Frontmost Window** | `Control-Option-G` | The window already in front |
+| **Capture Current Screen** | `Control-Option-Shift-G` | The entire display under the pointer at the start |
 
-The default shortcut is `Control-Option-G`. It can be changed in Settings.
+On a laptop with one display, **Capture Current Screen** selects it automatically.
+With several displays, move the pointer to the one you want before pressing
+the shortcut. Moving the pointer later won't switch the recording to a different
+display. Gif It asks macOS to exclude its own windows. If macOS can’t exclude
+the floating Stop control, Gif It hides it during screen capture.
+
+To record a background window, choose **Choose Window to Capture…** and use
+macOS's **Share This Window** control.
+
+Press either shortcut, choose **Stop Recording**, or use the floating Stop
+control to finish. Gif It converts and delivers the recording immediately.
+
+Change either shortcut in **Settings → Shortcuts**. Existing window shortcuts
+are preserved. If the window shortcut already uses `Control-Option-Shift-G`,
+the screen shortcut starts as `Control-Option-G`.
+
+## Preview and drag
+
+A thumbnail appears at the bottom right after a window or screen recording
+finishes exporting. Click it to play the GIF or MP4 in Quick Look, or drag
+it into Finder or an app that accepts files. Dragging copies the file and
+leaves the cached original available. The thumbnail disappears after six
+seconds and stays visible while you hover over it.
+
+Choose **Preview Last Recording** in the menu bar to reopen the latest recording
+without saving or pasting it. After a relaunch, Gif It looks for the newest
+finished recording still in its cache.
 
 ## Features
 
 - Frontmost-window capture with no picker to click through
+- Full-screen capture of one display, selected by pointer location
 - Optional macOS single-window picker for background windows
 - GIF and silent MP4 output
 - Cursor capture and native mouse-click rings
-- Configurable global start/stop shortcut
+- Separate configurable global shortcuts for window and screen capture
 - Clipboard delivery or a persistent destination folder
 - Floating recording indicator and menu-bar status
 - Automatic stop after 30 seconds
@@ -115,10 +137,24 @@ packaged app.
 - Format: looping GIF
 - Destination: clipboard
 - Capture: H.264 at 30 fps, maximum 1920×1080
-- GIF conversion: 15 fps, maximum 960-pixel edge
+- GIF conversion: Medium (20 fps, maximum 1,280-pixel edge)
 - Cursor and click rings: enabled
 - Maximum duration: 30 seconds
 - Audio: disabled
+
+Choose **Settings → Output → GIF quality** based on the motion and detail
+you need. The pixel limit applies to the longest edge. Gif It preserves
+the aspect ratio and never enlarges the source.
+
+| Preset | Target fps | Longest edge | Good for |
+| --- | ---: | ---: | --- |
+| Low | 10 | 640 px | Small files and simple steps |
+| Medium | 20 | 1,280 px | Everyday demos and code walkthroughs |
+| High | 30 | 1,920 px | Short animations, scrolling, and detailed interfaces |
+
+High takes longer to export and can produce large files. For a long animation
+or a screen with gradients, MP4 keeps more color detail and usually produces a
+smaller file. The GIF quality setting has no effect on MP4 recording.
 
 GIF clipboard delivery publishes both GIF data and a file URL. MP4 clipboard
 delivery publishes a persistent file URL. Clipboard artifacts are retained in
@@ -151,6 +187,10 @@ The Swift package is split into three targets:
 - `GifItApp` contains the SwiftUI menu-bar app, Settings UI, and main-actor
   workflow coordination.
 
+Window selection, the system picker, and display selection each provide a
+ScreenCaptureKit content filter to the same recorder. They share recording
+limits, conversion, delivery, and recovery.
+
 Recording and conversion work run through isolated async services. The app
 workflow uses explicit state transitions and injectable service boundaries so
 failure behavior can be tested without a live capture session.
@@ -165,9 +205,10 @@ swift test
 swift build -c release
 ```
 
-The test suite covers state transitions, startup cancellation, stale session
-events, repeated stops, recovery policy, clipboard failures, folder failures,
-atomic file replacement, cache pruning, GIF metadata, and settings persistence.
+The test suite covers display selection, shortcut migration, settings persistence,
+state transitions, startup cancellation, stale session events, repeated stops,
+recovery policy, clipboard failures, folder failures, atomic file replacement,
+cache pruning, and GIF metadata.
 
 ## Creating a release
 
@@ -187,7 +228,7 @@ a SHA-256 checksum, and attaches both files to the GitHub Release.
 
 Explicit window selection uses Apple's system content-sharing picker. The
 picker, its ordering, and its **Share This Window** confirmation UI are owned by
-macOS and cannot be restyled or reordered by the app, which is why the default
+macOS and cannot be restyled or reordered by the app, which is why the window
 shortcut resolves the frontmost window itself instead.
 
 Region capture, audio, trimming, captions, editing, launch at login, App Store

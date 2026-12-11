@@ -21,9 +21,9 @@ public final class GlobalShortcutRegistrar {
   private static let signature: OSType = 0x4749_4649  // GIFI
 
   private var eventHandler: EventHandlerRef?
-  private var hotKey: EventHotKeyRef?
+  private var registrations: [CaptureMode: (id: UInt32, key: EventHotKeyRef)] = [:]
   private var nextID: UInt32 = 1
-  private var action: (() -> Void)?
+  public var onPress: ((CaptureMode) -> Void)?
 
   public init() {
     var eventType = EventTypeSpec(
@@ -44,13 +44,17 @@ public final class GlobalShortcutRegistrar {
           nil,
           &hotKeyID
         )
-        guard status == noErr, hotKeyID.signature == GlobalShortcutRegistrar.signature else {
-          return status
+        guard status == noErr else { return status }
+        guard hotKeyID.signature == GlobalShortcutRegistrar.signature else {
+          return OSStatus(eventNotHandledErr)
         }
         let registrar = Unmanaged<GlobalShortcutRegistrar>.fromOpaque(userData)
           .takeUnretainedValue()
+        let id = hotKeyID.id
         MainActor.assumeIsolated {
-          registrar.action?()
+          if let mode = registrar.registrations.first(where: { $0.value.id == id })?.key {
+            registrar.onPress?(mode)
+          }
         }
         return noErr
       },
@@ -61,7 +65,12 @@ public final class GlobalShortcutRegistrar {
     )
   }
 
-  public func register(shortcut: GlobalShortcut, action: @escaping () -> Void) throws {
+  isolated deinit {
+    for registration in registrations.values { UnregisterEventHotKey(registration.key) }
+    if let eventHandler { RemoveEventHandler(eventHandler) }
+  }
+
+  public func register(_ shortcut: GlobalShortcut, for mode: CaptureMode) throws {
     guard !shortcut.modifiers.isEmpty else { throw GlobalShortcutError.missingModifier }
 
     var candidate: EventHotKeyRef?
@@ -79,9 +88,9 @@ public final class GlobalShortcutRegistrar {
       throw GlobalShortcutError.registrationFailed(status)
     }
 
-    if let hotKey { UnregisterEventHotKey(hotKey) }
-    hotKey = candidate
-    self.action = action
+    // Only replace this mode after Carbon accepts the new combination.
+    if let previous = registrations[mode] { UnregisterEventHotKey(previous.key) }
+    registrations[mode] = (identifier.id, candidate)
   }
 
   private func carbonModifiers(_ modifiers: ShortcutModifiers) -> UInt32 {

@@ -15,7 +15,7 @@ public enum GIFQuality: String, Codable, CaseIterable, Sendable {
   public var displayName: String {
     switch self {
     case .low: "Low"
-    case .standard: "Standard"
+    case .standard: "Medium"
     case .high: "High"
     }
   }
@@ -23,16 +23,23 @@ public enum GIFQuality: String, Codable, CaseIterable, Sendable {
   public var framesPerSecond: Double {
     switch self {
     case .low: 10
-    case .standard: 15
-    case .high: 20
+    case .standard: 20
+    case .high: 30
     }
+  }
+
+  /// GIF delays are whole hundredths of a second. Round frame boundaries so
+  /// 30 fps alternates 30 and 40 ms delays without speeding up the recording.
+  public func frameDelay(at index: Int) -> Double {
+    let ticks = 100 / framesPerSecond
+    return ((Double(index + 1) * ticks).rounded() - (Double(index) * ticks).rounded()) / 100
   }
 
   public var maximumPixelDimension: Double {
     switch self {
     case .low: 640
-    case .standard: 960
-    case .high: 1_440
+    case .standard: 1_280
+    case .high: 1_920
     }
   }
 }
@@ -55,6 +62,11 @@ public struct ShortcutModifiers: OptionSet, Codable, Hashable, Sendable {
   public static let shift = Self(rawValue: 1 << 3)
 }
 
+public enum CaptureMode: CaseIterable, Sendable {
+  case frontmostWindow
+  case currentScreen
+}
+
 public struct GlobalShortcut: Codable, Equatable, Sendable {
   public var keyCode: UInt32
   public var keyLabel: String
@@ -71,6 +83,16 @@ public struct GlobalShortcut: Codable, Equatable, Sendable {
     keyLabel: "G",
     modifiers: [.control, .option]
   )
+
+  public static let defaultScreenShortcut = GlobalShortcut(
+    keyCode: 5,
+    keyLabel: "G",
+    modifiers: [.control, .option, .shift]
+  )
+
+  public func matches(_ other: GlobalShortcut) -> Bool {
+    keyCode == other.keyCode && modifiers == other.modifiers
+  }
 
   public var displayName: String {
     var value = ""
@@ -89,7 +111,28 @@ public struct CaptureSettings: Codable, Equatable, Sendable {
   public var folderPath: String?
   public var includesCursor: Bool
   public var showsMouseClicks: Bool
+  // Keep the original storage key for existing window shortcuts.
   public var shortcut: GlobalShortcut
+  public var screenShortcut: GlobalShortcut
+
+  public subscript(shortcutFor mode: CaptureMode) -> GlobalShortcut {
+    get {
+      switch mode {
+      case .frontmostWindow: shortcut
+      case .currentScreen: screenShortcut
+      }
+    }
+    set {
+      switch mode {
+      case .frontmostWindow: shortcut = newValue
+      case .currentScreen: screenShortcut = newValue
+      }
+    }
+  }
+
+  public func mode(for shortcut: GlobalShortcut) -> CaptureMode? {
+    CaptureMode.allCases.first { self[shortcutFor: $0].matches(shortcut) }
+  }
 
   public init(
     format: CaptureFormat = .gif,
@@ -98,7 +141,8 @@ public struct CaptureSettings: Codable, Equatable, Sendable {
     folderPath: String? = nil,
     includesCursor: Bool = true,
     showsMouseClicks: Bool = true,
-    shortcut: GlobalShortcut = .defaultShortcut
+    shortcut: GlobalShortcut = .defaultShortcut,
+    screenShortcut: GlobalShortcut = .defaultScreenShortcut
   ) {
     self.format = format
     self.gifQuality = gifQuality
@@ -107,6 +151,7 @@ public struct CaptureSettings: Codable, Equatable, Sendable {
     self.includesCursor = includesCursor
     self.showsMouseClicks = showsMouseClicks
     self.shortcut = shortcut
+    self.screenShortcut = screenShortcut
   }
 
   private enum CodingKeys: String, CodingKey {
@@ -117,6 +162,7 @@ public struct CaptureSettings: Codable, Equatable, Sendable {
     case includesCursor
     case showsMouseClicks
     case shortcut
+    case screenShortcut
   }
 
   public init(from decoder: any Decoder) throws {
@@ -128,6 +174,10 @@ public struct CaptureSettings: Codable, Equatable, Sendable {
     includesCursor = try container.decode(Bool.self, forKey: .includesCursor)
     showsMouseClicks = try container.decode(Bool.self, forKey: .showsMouseClicks)
     shortcut = try container.decode(GlobalShortcut.self, forKey: .shortcut)
+    // A custom window binding may already use the new screen default.
+    screenShortcut =
+      try container.decodeIfPresent(GlobalShortcut.self, forKey: .screenShortcut)
+      ?? (shortcut.matches(.defaultScreenShortcut) ? .defaultShortcut : .defaultScreenShortcut)
   }
 }
 

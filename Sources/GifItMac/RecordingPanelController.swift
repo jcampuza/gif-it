@@ -7,30 +7,17 @@ public final class RecordingPanelController {
 
   public init() {}
 
-  public func show(startedAt: Date, stop: @escaping () -> Void) {
+  public func show(startedAt: Date, on screen: NSScreen? = nil, stop: @escaping () -> Void) {
     hide()
     let content = RecordingIndicatorView(startedAt: startedAt, stop: stop)
     let hosting = NSHostingView(rootView: content)
     let size = NSSize(width: 176, height: 46)
     hosting.frame = NSRect(origin: .zero, size: size)
 
-    let panel = NSPanel(
-      contentRect: NSRect(origin: .zero, size: size),
-      styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
-      backing: .buffered,
-      defer: false
-    )
-    panel.contentView = hosting
-    panel.isOpaque = false
-    panel.backgroundColor = .clear
-    panel.hasShadow = true
-    panel.level = .floating
-    panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
-    panel.hidesOnDeactivate = false
+    let panel = NSPanel.captureOverlay(content: hosting)
     panel.isMovableByWindowBackground = true
 
-    let screen = NSScreen.main ?? NSScreen.screens.first
-    if let frame = screen?.visibleFrame {
+    if let frame = (screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
       panel.setFrameOrigin(
         NSPoint(
           x: frame.midX - size.width / 2,
@@ -44,6 +31,25 @@ public final class RecordingPanelController {
   public func hide() {
     panel?.orderOut(nil)
     panel = nil
+  }
+}
+
+extension NSPanel {
+  static func captureOverlay(content: NSView) -> NSPanel {
+    let panel = NSPanel(
+      contentRect: content.bounds,
+      styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
+      backing: .buffered,
+      defer: false
+    )
+    panel.contentView = content
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+    panel.hasShadow = true
+    panel.level = .floating
+    panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
+    panel.hidesOnDeactivate = false
+    return panel
   }
 }
 
