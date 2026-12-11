@@ -2,52 +2,68 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    branches: [main]
+    tags: ["v*"]
 
 permissions:
   contents: write
 
+# Choose versions only after earlier runs have finished publishing their tags.
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+  group: gif-it-releases
+  queue: max
 
 jobs:
   release:
     name: Build and publish ARM release
     runs-on: macos-26
     timeout-minutes: 20
-
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
-      - name: Validate version tag
+      - name: Select release version
         id: version
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Release tags must use v<major>.<minor>.<patch>." >&2
-            exit 1
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version=$(./scripts/release-version.sh "$GITHUB_REF_NAME")
+          else
+            version=$(./scripts/release-version.sh)
           fi
-          echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$(gh release view "v$version" --json isDraft --jq .isDraft 2>/dev/null || true)" == false ]]; then
+            echo "Release v$version is already published."
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Verify source
-        run: |
-          swift format lint --recursive --strict Sources Tests Package.swift
-          swift test
+      - name: Check formatting and run tests
+        if: steps.version.outputs.published != 'true'
+        run: ./scripts/verify.sh
 
-      - name: Package release
+      - name: Package and verify release
+        if: steps.version.outputs.published != 'true'
         env:
           GIF_IT_BUILD_NUMBER: ${{ github.run_number }}
-        run: ./scripts/package-release.sh "${{ steps.version.outputs.value }}"
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          ./scripts/package-release.sh "$VERSION"
+          (cd dist && shasum -a 256 -c "Gif-It-$VERSION-macos-arm64.zip.sha256")
 
-      - name: Publish GitHub release
+      - name: Tag the verified commit and publish the download
+        if: steps.version.outputs.published != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.value }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
+          tag="v$VERSION"
+          if ! git show-ref --verify --quiet "refs/tags/$tag"; then
+            git push origin "$GITHUB_SHA:refs/tags/$tag"
+          fi
+          gh release create "$tag" \
             "dist/Gif-It-$VERSION-macos-arm64.zip" \
             "dist/Gif-It-$VERSION-macos-arm64.zip.sha256" \
             --verify-tag \
