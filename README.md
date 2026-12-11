@@ -200,8 +200,7 @@ failure behavior can be tested without a live capture session.
 Run the full checks with:
 
 ```sh
-swift format lint --recursive --strict Sources Tests Package.swift
-swift test
+./scripts/verify.sh
 swift build -c release
 ```
 
@@ -210,19 +209,26 @@ state transitions, startup cancellation, stale session events, repeated stops,
 recovery policy, clipboard failures, folder failures, atomic file replacement,
 cache pruning, and GIF metadata.
 
-## Creating a release
+## Pull requests and releases
 
-Push a semantic version tag to build and publish an ARM-only GitHub Release:
+Every pull request runs the versioning tests, Swift formatting checks, Swift
+tests, and an optimized build on macOS. These checks have read-only access.
 
-```sh
-VERSION=0.1.1
-git tag "v$VERSION"
-git push origin "v$VERSION"
-```
+Every push to `main`, including a merged pull request, starts a release. Runs
+queue so that each build can see the tags published by earlier runs. The next
+version increments the patch number of the highest stable `vMAJOR.MINOR.PATCH`
+tag. For example, `v0.1.2` becomes `v0.1.3`. A repository without a version tag
+starts at `v0.1.0`.
 
-The release workflow validates the source, creates an ad-hoc-signed app bundle,
-checks its signature and version metadata, packages it with `ditto`, generates
-a SHA-256 checksum, and attaches both files to the GitHub Release.
+The release workflow reruns the checks, builds the ad-hoc-signed ARM64 app,
+verifies its signature, metadata, and ZIP checksum, then tags the tested commit.
+The [GitHub release](https://github.com/jcampuza/gif-it/releases/latest) includes
+the app ZIP, its SHA-256 checksum, and generated release notes.
+
+To set a specific version, push a stable version tag such as `v1.0.0` on the
+intended commit. The same workflow publishes that version. To retry a failed
+release, rerun its job in GitHub Actions. The workflow reuses a tag already on
+that commit and skips a release that has already been published.
 
 ## Current scope
 
